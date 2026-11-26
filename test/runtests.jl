@@ -2,6 +2,18 @@ using Test
 using JSONPointer
 using OrderedCollections
 
+# Build nested test data by assigning paths, rather than storing Pointer keys.
+function document(pairs::Pair...)
+    doc = OrderedDict{String,Any}()
+    for (key, value) in pairs
+        set_pointer!(doc, key, value)
+    end
+    return doc
+end
+
+include("regressions.jl")
+include("dict_interface.jl")
+
 import JSONPointer: ElementInsertionError, ElementRetrievalError 
 
 @testset "Basic Tests" begin
@@ -17,7 +29,6 @@ import JSONPointer: ElementInsertionError, ElementRetrievalError
         " " => 7,
         "m~n" => 8
     )
-    pointer_doc = PointerDict(pointer_doc)
 
     @test pointer_doc[j""] == pointer_doc
     @test pointer_doc[j"/foo"] == ["bar", "baz"] == get_pointer(pointer_doc, j"/foo")
@@ -79,7 +90,7 @@ end
         " "=> 7,
         "m~n"=> 8,
     )
-    pointer_doc = PointerDict(doc)
+    pointer_doc = doc
 
     @test pointer_doc[j"#"] == pointer_doc
     @test pointer_doc[j"#/foo"] == ["bar", "baz"]
@@ -143,7 +154,7 @@ end
     set_pointer!(doc, p2, 2)
     @test length(doc) == 2
 
-    pointer_doc = PointerDict(p1 =>1, p2 => 2)
+    pointer_doc = document(p1 =>1, p2 => 2)
 
     @test haskey(pointer_doc, p1)
     @test haskey(pointer_doc, p2)
@@ -159,18 +170,18 @@ end
     p1 = j"/ab/1"
     p2 = j"/cd/2/ef"
 
-    pointer_doc = PointerDict(p1 => "This", p2 => "Is my Data")
+    pointer_doc = document(p1 => "This", p2 => "Is my Data")
     @test pointer_doc[p1] == "This"
     @test pointer_doc[p2] == "Is my Data"
 
-    # Constructing different Dict type with JSONPointer key is not supported.
+    # Pointer-key dictionaries store literal keys, not a nested document.
     doc = Dict(p1 => "This", p2 => "Is my Data")
-    @test_broken get_pointer(doc, p1)
+    @test_throws ArgumentError get_pointer(doc, p1)
 end
 
 @testset "test for 'getindex', 'get', 'get!'" begin
     doc = [Dict("a" => 10)]
-    pointer_doc = [PointerDict("a" => 10)]
+    pointer_doc = [document("a" => 10)]
     @test doc[j"/1/a"] == 10
     @test pointer_doc[j"/1/a"] == 10
 
@@ -180,7 +191,7 @@ end
     @test get_pointer(doc, p1, missing) == "sooo deep"
     @test ismissing(get_pointer(doc, j"/nonexist", missing))
 
-    pointer_doc = PointerDict(doc)
+    pointer_doc = doc
     @test pointer_doc[p1] == "sooo deep"
     @test ismissing(get(pointer_doc, j"/nonexist", missing))
 
@@ -217,7 +228,7 @@ end
     @test get(pointer_doc, j"/5", missing) |> ismissing
     @test get(() -> "fallback", pointer_doc, j"/5") == "fallback"
 
-    pointer_doc = PointerDict()
+    pointer_doc = document()
     @test "this" == get!(pointer_doc, j"/a", "this")
     @test pointer_doc[j"/a"] == pointer_doc["a"] == "this"
 
@@ -241,7 +252,7 @@ end
     p2 = j"/\559"
     p3 = j"/\900/10"
 
-    d = PointerDict(p1 => 1, p2 => 2, p3 => 3)
+    d = document(p1 => 1, p2 => 2, p3 => 3)
     @test d[p1] == 1
     @test d["5"] == 1
     @test d[p2] == 2
@@ -267,12 +278,12 @@ end
 end
 
 @testset "Failed setindex!" begin
-    d = PointerDict("a" => [1])
+    d = document("a" => [1])
     @test_throws ElementInsertionError d[j"/a/b"] = 1
 end
 
 @testset "grow object and array" begin
-    d = PointerDict(j"/a" => Dict())
+    d = document(j"/a" => Dict())
     d[j"/a/b"] = []
     d[j"/a/b/2"] = 1
     d[j"/a/b/5"] = 2
@@ -291,14 +302,14 @@ end
     p5 = j"/a/5::boolean"
     p6 = j"/a/6::null"
 
-    pointer_doc = PointerDict(p1 =>"string", p2 => 1, p3 => Dict(), p4 => [], p5 => true, p6 => missing)
+    pointer_doc = document(p1 =>"string", p2 => 1, p3 => Dict(), p4 => [], p5 => true, p6 => missing)
     @test pointer_doc[p1] == "string"
     @test pointer_doc[p2] == 1
     
     @test_throws ArgumentError pointer_doc[p1] = 1
     @test_throws ArgumentError pointer_doc[p2] = "string"
     
-    d = PointerDict(p1 =>missing, p2 => missing, p3 => missing, p4 => missing, p5 => missing)
+    d = document(p1 =>missing, p2 => missing, p3 => missing, p4 => missing, p5 => missing)
     @test d[p1] == ""
     @test d[p2] == 0
     @test isa(d[p3], OrderedDict)
@@ -318,55 +329,6 @@ end
 
 end
 
-@testset "PointerDicts" begin
-    d = Dict("foo"=>1, "bar"=>2)
-    _keys = collect(keys(d))
-    pd = PointerDict(d)
-
-    @test length(pd) == length(d)
-
-    @test empty!(PointerDict(Dict("foo"=>1, :bar=>2))) isa PointerDict
-    @test empty(pd) == PointerDict(empty(d))
-
-    @test haskey(pd, "foo")
-    @test getkey(pd, "buz", nothing) === nothing
-
-    @testset "convert" begin
-        expected = OrderedDict
-        result = convert(expected, pd)
-
-        @test result isa expected
-    end
-
-    @testset "iterate" begin
-        @test iterate(pd) == iterate(d)
-        @test iterate(pd, 1) == iterate(d, 1)
-        @test iterate(pd, 2) == iterate(d, 2)
-    end
-
-    @testset "iteratorsize" begin
-        @test Base.IteratorSize(pd) == Base.IteratorSize(d)
-    end
-
-    @testset "iteratoreltype" begin
-        @test Base.IteratorEltype(pd) == Base.IteratorEltype(d)
-    end
-
-    push!(pd, "buz" => 10)
-    @test pop!(pd, "buz") == 10
-    @test pop!(pd, "buz", 20) == 20
-    @test get(pd, delete!(pd, "foo"), 10) == 10
-
-    @testset "merge & mergewith" begin
-        a = PointerDict(j"/dict/a"=>1, j"/array/1"=>2, "c"=>3)
-        b = PointerDict(j"/dict/b"=>4, j"/array/1"=>5)
-        c = PointerDict(j"/dict/dict"=>Dict("aa"=>100), "d"=>nothing)
-
-        @test @inferred(merge(a, b)) == PointerDict(j"/dict/a" => 1, "c"=>3, j"/dict/b" => 4, j"/array"=>Any[2, 5])
-        @test @inferred(merge(a, b, c)) == PointerDict(j"/dict/a" => 1, "c"=>3, j"/dict/b" => 4, j"/array"=>Any[2, 5], j"/dict/dict" => Dict("aa" => 100), "d" => nothing)
-    end
-end
-
 @testset "Miscellaneous" begin 
     p1 = j"/a/b/1/c"
 
@@ -374,8 +336,8 @@ end
     @test p1 != j"/b/a/1/c"
 
     arr = [1,2,3]
-    haskey(arr, j"/1")
-    !haskey(arr, j"/4")
+    @test haskey(arr, j"/1")
+    @test !haskey(arr, j"/4")
 end
 
 @testset "append!, deleteat!, pop! for JSONPointer " begin 
@@ -398,7 +360,7 @@ end
     @test pop!(p3) == j"/Root/Array/id"
 
     @test append!(p4, 2) == j"/Root/Array/3/comments/1/2"
-    deleteat!(p4, 5) == j"/Root/Array/3/comments/2"
+    @test deleteat!(p4, 5) == j"/Root/Array/3/comments/2"
     @test pop!(p4) == j"/Root/Array/3/comments"
 end
 
@@ -434,68 +396,26 @@ end
     @test get_pointer(ordered_dict, j"/baz") == 6
 end
 
-@testset "keytype" begin
-    pd_str = PointerDict("a" => 1, "b" => 2)
-    @test keytype(pd_str) == String
-    @test keytype(typeof(pd_str)) == String
-
-    pd_sym = PointerDict(Dict(:a => 1, :b => 2))
-    @test keytype(pd_sym) == Symbol
-    @test keytype(typeof(pd_sym)) == Symbol
-end
-
-@testset "IteratorSize / IteratorEltype on type" begin
-    pd = PointerDict("a" => 1)
-    @test Base.IteratorSize(typeof(pd)) == Base.HasLength()
-    @test Base.IteratorEltype(typeof(pd)) == Base.HasEltype()
-end
-
 @testset "get / get! Pointer overloads" begin
-    pd = PointerDict("a" => 1, "b" => 2)
+    pd = document("a" => 1, "b" => 2)
 
     @test get(pd, j"/a", 99) == 1
     @test get(pd, j"/missing", 99) == 99
 
-    pd2 = PointerDict("a" => 1)
+    pd2 = document("a" => 1)
     @test get!(pd2, j"/new", 42) == 42
     @test pd2[j"/new"] == 42
     @test get!(pd2, j"/a", 999) == 1
 
-    @test get(() -> 99, PointerDict("a" => 1), j"/a") == 1
-    @test get(() -> 99, PointerDict("a" => 1), j"/missing") == 99
+    @test get(() -> 99, document("a" => 1), j"/a") == 1
+    @test get(() -> 99, document("a" => 1), j"/missing") == 99
 
-    pd3 = PointerDict("a" => 1)
+    pd3 = document("a" => 1)
     @test get!(() -> 42, pd3, j"/new") == 42
     @test pd3[j"/new"] == 42
     counter = Ref(0)
     @test get!(() -> (counter[] += 1; 999), pd3, j"/a") == 1
     @test counter[] == 0
-end
-
-@testset "merge promotion and edge cases" begin
-    a = PointerDict("a" => 1, "b" => 2)
-    b = PointerDict("b" => 20, "c" => 30)
-
-    m1 = merge(a)
-    @test m1 == a
-    @test m1 !== a
-    m1["a"] = 999
-    @test a["a"] == 1
-
-    @test merge(a, PointerDict()) == a
-
-    a_int = PointerDict(Dict{String,Int}("a" => 1))
-    b_flt = PointerDict(Dict{String,Float64}("b" => 2.5))
-    @test valtype(merge(a_int, b_flt)) == Float64
-
-    a_int2 = PointerDict(Dict{String,Int}("a" => 1))
-    b_str = PointerDict(Dict{String,String}("b" => "hi"))
-    @test valtype(merge(a_int2, b_str)) == Any
-
-    @test keytype(merge(a, b)) == String
-    sa = PointerDict(Dict(:a => 1))
-    sb = PointerDict(Dict(:b => 2))
-    @test keytype(merge(sa, sb)) == Symbol
 end
 
 @testset "misc test coverage" begin
@@ -506,13 +426,6 @@ end
     p2 = j"/NullArray/1::null"
     @test eltype(p2) == Missing 
     @test ismissing(JSONPointer._null_value(p2))
-
-
-    pointer_doc = PointerDict(Dict(:a => 1))
-    @test isa(pointer_doc, PointerDict)
-    @test isa(PointerDict(pointer_doc), PointerDict)
-
-    @test JSONPointer.dicttype(pointer_doc) == PointerDict
 
     doc = Dict("a" => 1)
     set_pointer!(doc, "b", 2)

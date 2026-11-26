@@ -11,13 +11,28 @@ Transform escaped characters in JPaths back to their original value.
 https://tools.ietf.org/html/rfc6901
 """
 function _unescape_jpath(raw::AbstractString)
-    m = match(r"%([0-9A-F]{2})", raw)
-    if m !== nothing
-        for c in m.captures
-            raw = replace(raw, "%$(c)" => Char(parse(UInt8, "0x$(c)")))
+    bytes = UInt8[]
+    input = codeunits(raw)
+    i = 1
+    while i <= length(input)
+        if input[i] == UInt8('%')
+            if i + 2 > length(input)
+                throw(ArgumentError("Incomplete percent escape in JSON Pointer URI fragment"))
+            end
+            hex = String(UInt8[input[i + 1], input[i + 2]])
+            occursin(r"^[0-9a-fA-F]{2}$", hex) || throw(ArgumentError("Invalid percent escape in JSON Pointer URI fragment"))
+            byte = tryparse(UInt8, hex; base = 16)
+            byte === nothing && throw(ArgumentError("Invalid percent escape in JSON Pointer URI fragment"))
+            push!(bytes, byte)
+            i += 3
+        else
+            push!(bytes, input[i])
+            i += 1
         end
     end
-    return raw
+    decoded = String(bytes)
+    isvalid(decoded) || throw(ArgumentError("JSON Pointer URI fragment must decode to valid UTF-8"))
+    return decoded
 end
 
 function _last_element_to_type!(jk)
@@ -96,7 +111,7 @@ function Pointer(token_string::AbstractString; shift_index::Bool = false)
     end
     tokens = convert(
         Vector{Union{String, Int}},
-        String.(split(token_string, TOKEN_PREFIX; keepempty = false)),
+        String.(split(token_string[2:end], TOKEN_PREFIX; keepempty = true)),
     )
     if length(tokens) == 0
         return Pointer{Any}([""])
@@ -114,7 +129,8 @@ function Pointer(token_string::AbstractString; shift_index::Bool = false)
         elseif occursin(r"^\\\d+$", token) # literal string for a number
             tokens[i] = String(chop(token; head = 1, tail = 0))
         elseif occursin("~", token)
-            tokens[i] = replace(replace(token, "~0" => "~"), "~1" => "/")
+            occursin(r"~(?:[^01]|$)", token) && throw(ArgumentError("Invalid JSON Pointer escape; use ~0 for ~ and ~1 for /"))
+            tokens[i] = replace(replace(token, "~1" => "/"), "~0" => "~")
         end
     end
     return Pointer{T}(tokens)
@@ -139,27 +155,10 @@ Base.haskey(A::AbstractArray, p::Pointer) = _haskey(A, p)
 Base.get(A::AbstractArray, p::Pointer, default) = _get(A, p, default)
 Base.get(f::Base.Callable, A::AbstractArray, p::Pointer) = _get(f, A, p)
 
-function Base.unique(arr::AbstractArray{<:Pointer, N}) where {N}
-    out = deepcopy(arr)
-    if isempty(arr)
-        return out
-    end
-    pointers = getfield.(arr, :tokens)
-    if allunique(pointers)
-        return out
-    end
-    delete_target = Int[]
-    for p in pointers
-        indicies = findall(el -> el == p, pointers)
-        if length(indicies) > 1
-            append!(delete_target, indicies[1:end-1])
-        end
-    end
-    deleteat!(out, unique(delete_target))
-    return out
-end
-
+Base.:(==)(::Pointer, ::Pointer) = false
 Base.:(==)(a::Pointer{U}, b::Pointer{U}) where {U} = a.tokens == b.tokens
+Base.isequal(a::Pointer, b::Pointer) = a == b
+Base.hash(p::Pointer, h::UInt) = hash(p.tokens, hash(eltype(p), h))
 
 function _get(f::Base.Callable, collection, p::Pointer)
     _haskey(collection, p) ? _getindex(collection, p) : f()
@@ -176,7 +175,22 @@ end
 
 _checked_get(collection::AbstractArray, token::Int) = collection[token]
 _checked_get(collection::Tuple, token::Int) = collection[token]
-_checked_get(collection::AbstractDict, token::String) = get_pointer(collection, token)
+_checked_get(collection::AbstractDict, token::String) = collection[_pointer_key(collection, token)]
+
+# A token names an object member. Convert it only for explicitly Symbol-keyed
+# dictionaries; never guess between String and Symbol keys in mixed dictionaries.
+function _check_pointer_keys(collection::AbstractDict{K}) where {K}
+    if K <: AbstractString || K === Symbol
+        return
+    elseif String <: K && all(k -> k isa AbstractString, keys(collection))
+        return
+    end
+    throw(ArgumentError("JSON Pointer requires AbstractString or Symbol dictionary keys; got key type $K. Use a string-keyed dictionary or Dict{Symbol, V}."))
+end
+function _pointer_key(collection::AbstractDict{K}, token::String) where {K}
+    _check_pointer_keys(collection)
+    return K === Symbol ? Symbol(token) : token
+end
 
 # ==============================================================================
 
@@ -192,7 +206,11 @@ function _haskey(collection, p::Pointer)
     return true
 end
 
-_haskey(collection::AbstractDict, token::String) = haskey(collection, token)
+_haskey(collection::AbstractDict, token::String) = haskey(collection, _pointer_key(collection, token))
+function _haskey(collection::AbstractDict, token::Int)
+    _check_pointer_keys(collection)
+    return false
+end
 
 function _haskey(collection::AbstractArray, token::Int)
     return 1 <= token <= length(collection)
@@ -272,6 +290,7 @@ function _add_element_if_needed(prev::AbstractVector{T}, k::Int) where {T}
 end
 
 function _add_element_if_needed(prev::AbstractDict{K, V}, k::String) where {K, V}
+    k = _pointer_key(prev, k)
     if !haskey(prev, k)
         prev[k] = _null_value(V)
     end
@@ -284,20 +303,24 @@ function _new_data(x::T, ::String) where T <: AbstractDict
 end
 
 function _setindex!(collection::AbstractDict, v, p::Pointer)
+    p isa Pointer{Nothing} && throw(ArgumentError("Cannot replace the root dictionary in place using an empty JSON Pointer"))
     prev = collection
     for (i, token) in enumerate(p.tokens)
+        prev isa AbstractDict && _check_pointer_keys(prev)
         if !hasmethod(_add_element_if_needed, (typeof(prev), typeof(token)))
             throw(ElementInsertionError(collection, p, i))
         end    
         _add_element_if_needed(prev, token)
+        key = prev isa AbstractDict ? _pointer_key(prev, token) : token
         if i < length(p)
-            if ismissing(prev[token])
-                prev[token] = _new_data(prev, p.tokens[i + 1])
+            if ismissing(prev[key])
+                prev[key] = _new_data(prev, p.tokens[i + 1])
             end
-            prev = prev[token]
+            prev = prev[key]
         end
     end
-    prev[p.tokens[end]] = _convert_v(v, p)
+    key = prev isa AbstractDict ? _pointer_key(prev, p.tokens[end]) : p.tokens[end]
+    prev[key] = _convert_v(v, p)
     return v
 end
 
@@ -326,7 +349,7 @@ function Base.showerror(io::IO, err::ElementRetrievalError)
 
     width_limit = displaysize()[2] * 3
     if textwidth(error_msg) >= width_limit
-        print(io, error_msg[1:width_limit - 6], "...")
+        print(io, first(error_msg, max(0, width_limit - 6)), "...")
     else 
         print(io, error_msg)
     end
