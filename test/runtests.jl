@@ -14,7 +14,9 @@ end
 include("regressions.jl")
 include("dict_interface.jl")
 
-import JSONPointer: ElementInsertionError, ElementRetrievalError 
+import JSONPointer: ElementInsertionError, ElementRetrievalError
+
+include("issue_fixes.jl")
 
 @testset "Basic Tests" begin
     pointer_doc = Dict(

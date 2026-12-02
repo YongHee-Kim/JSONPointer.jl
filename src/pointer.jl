@@ -97,6 +97,15 @@ Follows IETF JavaScript Object Notation (JSON) Pointer https://tools.ietf.org/ht
 """
 struct Pointer{T}
     tokens::Vector{Union{String, Int}}
+    function Pointer{T}(tokens::AbstractVector) where {T}
+        converted = convert(Vector{Union{String, Int}}, tokens)
+        for token in converted
+            if token isa Int && token <= 0
+                throw(ArgumentError("JSON Pointer array indices must be positive integers; got $token"))
+            end
+        end
+        return new{T}(converted)
+    end
 end
 
 function Pointer(token_string::AbstractString; shift_index::Bool = false)
@@ -119,13 +128,14 @@ function Pointer(token_string::AbstractString; shift_index::Bool = false)
     T = _last_element_to_type!(tokens)
     for (i, token) in enumerate(tokens)
         if occursin(r"^\d+$", token) # index of a array
-            tokens[i] = parse(Int, token)
+            idx = parse(Int, token)
             if shift_index
-                tokens[i] += 1
+                idx = Base.checked_add(idx, 1)
             end
-            if iszero(tokens[i])
+            if iszero(idx)
                 throw(ArgumentError("Julia uses 1-based indexing, use '1' instead of '0' (or pass `shift_index = true` to convert from 0-based)"))
             end
+            tokens[i] = idx
         elseif occursin(r"^\\\d+$", token) # literal string for a number
             tokens[i] = String(chop(token; head = 1, tail = 0))
         elseif occursin("~", token)
@@ -141,36 +151,77 @@ Base.eachindex(x::Pointer) = eachindex(x.tokens)
 
 Base.eltype(::Pointer{T}) where {T} = T
 
-function Base.show(io::IO, x::Pointer{T}) where {T}
-    print(io, "JSONPointer{", T, "}(\"/", join(x.tokens, "/"), "\")")
+function _type_suffix(::Type{T}) where {T}
+    T === Any && return ""
+    T === String && return "::string"
+    T === Union{Int, Float64} && return "::number"
+    T === OrderedDict{String, Any} && return "::object"
+    T === Vector{Any} && return "::array"
+    T === Bool && return "::boolean"
+    T === Missing && return "::null"
+    return nothing
 end
 
-function Base.show(io::IO, ::Pointer{Nothing})
-    print(io, "JSONPointer{Nothing}(\"\")")
+function _escape_token(token::Int)
+    return string(token)
+end
+function _escape_token(token::String)
+    if occursin(r"^\d+$", token)
+        return "\\" * token
+    end
+    return replace(replace(token, "~" => "~0"), "/" => "~1")
+end
+
+function _can_roundtrip_tokens(tokens::Vector{Union{String, Int}})
+    isempty(tokens) && return false
+    for token in tokens
+        if token isa String && occursin(r"^\\\d+$", token)
+            return false
+        end
+    end
+    last_tok = tokens[end]
+    if last_tok isa String && occursin("::", last_tok)
+        return false
+    end
+    return true
+end
+
+function Base.show(io::IO, x::Pointer{T}) where {T}
+    suffix = _type_suffix(T)
+    if suffix !== nothing && _can_roundtrip_tokens(x.tokens)
+        path = "/" * join((_escape_token(tok) for tok in x.tokens), "/") * suffix
+        print(io, "JSONPointer.Pointer(", repr(path), ")")
+    else
+        print(io, "JSONPointer.Pointer{", T, "}(")
+        show(io, x.tokens)
+        print(io, ")")
+    end
+end
+
+function Base.show(io::IO, x::Pointer{Nothing})
+    if length(x.tokens) == 1 && x.tokens[1] == ""
+        print(io, "JSONPointer.Pointer(\"\")")
+    else
+        print(io, "JSONPointer.Pointer{Nothing}(")
+        show(io, x.tokens)
+        print(io, ")")
+    end
 end
 
 
 Base.getindex(A::AbstractArray, p::Pointer) = _getindex(A, p)
 Base.haskey(A::AbstractArray, p::Pointer) = _haskey(A, p)
 Base.get(A::AbstractArray, p::Pointer, default) = _get(A, p, default)
-Base.get(f::Base.Callable, A::AbstractArray, p::Pointer) = _get(f, A, p)
+Base.get(f::Base.Callable, A::AbstractArray, p::Pointer) = _get_lazy(f, A, p)
 
 Base.:(==)(::Pointer, ::Pointer) = false
 Base.:(==)(a::Pointer{U}, b::Pointer{U}) where {U} = a.tokens == b.tokens
 Base.isequal(a::Pointer, b::Pointer) = a == b
 Base.hash(p::Pointer, h::UInt) = hash(p.tokens, hash(eltype(p), h))
 
-function _get(f::Base.Callable, collection, p::Pointer)
-    _haskey(collection, p) ? _getindex(collection, p) : f()
-end
-function _get!(f::Base.Callable, collection, p::Pointer)
-    if _haskey(collection, p)
-        return _getindex(collection, p)
-    end
-    v = f()
-    _setindex!(collection, v, p)
-    return v
-end
+struct _NotFound end
+const _NOT_FOUND = _NotFound()
+
 # ==============================================================================
 
 _checked_get(collection::AbstractArray, token::Int) = collection[token]
@@ -194,17 +245,36 @@ end
 
 # ==============================================================================
 
-_haskey(::Any, ::Pointer{Nothing}) = true
-
-function _haskey(collection, p::Pointer)
-    for token in p.tokens
-        if !_haskey(collection, token)
-            return false
-        end
-        collection = _checked_get(collection, token)
-    end
-    return true
+function _try_step(collection::AbstractDict, token::String)
+    key = _pointer_key(collection, token)
+    return get(collection, key, _NOT_FOUND)
 end
+function _try_step(collection::AbstractDict, ::Int)
+    _check_pointer_keys(collection)
+    return _NOT_FOUND
+end
+function _try_step(collection::AbstractArray, token::Int)
+    return checkbounds(Bool, collection, token) ? collection[token] : _NOT_FOUND
+end
+function _try_step(collection::Tuple, token::Int)
+    return 1 <= token <= length(collection) ? collection[token] : _NOT_FOUND
+end
+_try_step(::Any, ::Any) = _NOT_FOUND
+
+_try_get(collection, ::Pointer{Nothing}) = collection
+function _try_get(collection, p::Pointer)
+    current = collection
+    for token in p.tokens
+        current = _try_step(current, token)
+        current === _NOT_FOUND && return _NOT_FOUND
+    end
+    return current
+end
+
+# ==============================================================================
+
+_haskey(::Any, ::Pointer{Nothing}) = true
+_haskey(collection, p::Pointer) = _try_get(collection, p) !== _NOT_FOUND
 
 _haskey(collection::AbstractDict, token::String) = haskey(collection, _pointer_key(collection, token))
 function _haskey(collection::AbstractDict, token::Int)
@@ -213,7 +283,7 @@ function _haskey(collection::AbstractDict, token::Int)
 end
 
 function _haskey(collection::AbstractArray, token::Int)
-    return 1 <= token <= length(collection)
+    return checkbounds(Bool, collection, token)
 end
 function _haskey(collection::Tuple, token::Int)
     return 1 <= token <= length(collection)
@@ -223,30 +293,43 @@ _haskey(::Any, ::Any) = false
 # ==============================================================================
 _getindex(collection, ::Pointer{Nothing}) = collection
 function _getindex(collection, p::Pointer)
+    current = collection
     for (i, token) in enumerate(p.tokens)
-        if !_haskey(collection, token)
-            throw(ElementRetrievalError(collection, p, i))
+        next_val = _try_step(current, token)
+        if next_val === _NOT_FOUND
+            throw(ElementRetrievalError(current, p, i))
         end
-        collection = _checked_get(collection, token)
+        current = next_val
     end
-    return collection
+    return current
 end
 
 # ==============================================================================
 
 function _get(collection, p::Pointer, default)
-    if _haskey(collection, p)
-        return _getindex(collection, p)
-    end
-    return default
+    val = _try_get(collection, p)
+    return val === _NOT_FOUND ? default : val
+end
+function _get_lazy(f, collection, p::Pointer)
+    val = _try_get(collection, p)
+    return val === _NOT_FOUND ? f() : val
 end
 function _get!(collection, p::Pointer, default)
-    if _haskey(collection, p)
-        return _getindex(collection, p)
-    else 
+    val = _try_get(collection, p)
+    if val === _NOT_FOUND
         _setindex!(collection, default, p)
+        return default
     end
-    return default
+    return val
+end
+function _get_lazy!(f, collection, p::Pointer)
+    val = _try_get(collection, p)
+    if val === _NOT_FOUND
+        v = f()
+        _setindex!(collection, v, p)
+        return v
+    end
+    return val
 end
 
 # ==============================================================================
@@ -281,51 +364,134 @@ function _convert_v(v::V, p::Pointer{U}) where {U, V}
     end
 end
 
-function _add_element_if_needed(prev::AbstractVector{T}, k::Int) where {T}
-    x = k - length(prev)
-    if x > 0
-        append!(prev, [_null_value(T) for _ = 1:x])
+function _build_subtree(p::Pointer, start_idx::Int, leaf_value)
+    for j in start_idx:length(p.tokens)
+        tok = p.tokens[j]
+        if tok isa Int && tok <= 0
+            throw(ElementInsertionError(nothing, p, j,
+                "JSON Pointer array indices must be positive integers; got $tok"))
+        end
+    end
+    val = leaf_value
+    for j in length(p.tokens):-1:start_idx
+        tok = p.tokens[j]
+        if tok isa Int
+            vec = Vector{Any}(missing, tok)
+            vec[tok] = val
+            val = vec
+        else
+            val = OrderedDict{String, Any}(tok => val)
+        end
+    end
+    return val
+end
+
+function _assign_dict_entry!(prev::AbstractDict{K, V}, key, subtree, p::Pointer, token_index::Int) where {K, V}
+    converted_sub = try
+        convert(V, subtree)
+    catch err
+        err isa Union{MethodError, InexactError, ArgumentError, DomainError} || rethrow()
+        throw(ElementInsertionError(prev, p, token_index,
+            "cannot create nested $(typeof(subtree)) in $(typeof(prev)) (value type $V)"))
+    end
+    prev[key] = converted_sub
+    return
+end
+
+function _assign_vector_entry!(
+    prev::AbstractVector{T},
+    token::Int,
+    value,
+    p::Pointer,
+    token_index::Int;
+    is_intermediate::Bool = false,
+) where {T}
+    converted_val = if is_intermediate
+        try
+            convert(T, value)
+        catch err
+            err isa Union{MethodError, InexactError, ArgumentError, DomainError} || rethrow()
+            throw(ElementInsertionError(prev, p, token_index,
+                "cannot create nested $(typeof(value)) in $(typeof(prev)) (element type $T)"))
+        end
+    else
+        convert(T, value)
+    end
+    if checkbounds(Bool, prev, token)
+        prev[token] = converted_val
+        return
+    end
+    if firstindex(prev) != 1 || token <= lastindex(prev)
+        throw(ElementInsertionError(prev, p, token_index,
+            "cannot grow $(typeof(prev)) with axes $(axes(prev)) to index $token"))
+    end
+    growth = Base.checked_sub(token, length(prev))
+    if growth == 1
+        push!(prev, converted_val)
+    else
+        pad = Vector{T}(undef, growth)
+        for j in 1:(growth - 1)
+            pad[j] = convert(T, _null_value(T))
+        end
+        pad[growth] = converted_val
+        append!(prev, pad)
     end
     return
 end
 
-function _add_element_if_needed(prev::AbstractDict{K, V}, k::String) where {K, V}
-    k = _pointer_key(prev, k)
-    if !haskey(prev, k)
-        prev[k] = _null_value(V)
-    end
-end
-
-_new_data(::Any, n::Int) = Vector{Any}(missing, n)
-_new_data(::AbstractVector, ::String) = OrderedDict{String, Any}()
-function _new_data(x::T, ::String) where T <: AbstractDict
-    OrderedDict{String, Any}()
-end
-
 function _setindex!(collection::AbstractDict, v, p::Pointer)
-    p isa Pointer{Nothing} && throw(ArgumentError("Cannot replace the root dictionary in place using an empty JSON Pointer"))
+    if p isa Pointer{Nothing} || isempty(p.tokens)
+        throw(ArgumentError("Cannot replace the root dictionary in place using an empty JSON Pointer"))
+    end
+    converted = _convert_v(v, p)
     prev = collection
-    for (i, token) in enumerate(p.tokens)
-        prev isa AbstractDict && _check_pointer_keys(prev)
-        if !hasmethod(_add_element_if_needed, (typeof(prev), typeof(token)))
-            throw(ElementInsertionError(collection, p, i))
-        end    
-        _add_element_if_needed(prev, token)
-        key = prev isa AbstractDict ? _pointer_key(prev, token) : token
-        if i < length(p)
-            if ismissing(prev[key])
-                prev[key] = _new_data(prev, p.tokens[i + 1])
+    n = length(p.tokens)
+    for i in 1:n
+        token = p.tokens[i]
+        if prev isa AbstractDict
+            _check_pointer_keys(prev)
+            if !(token isa String)
+                throw(ElementInsertionError(prev, p, i))
             end
-            prev = prev[key]
+            key = _pointer_key(prev, token)
+            if i == n
+                prev[key] = converted
+                return v
+            end
+            next_val = get(prev, key, _NOT_FOUND)
+            if next_val === _NOT_FOUND || ismissing(next_val)
+                subtree = _build_subtree(p, i + 1, converted)
+                _assign_dict_entry!(prev, key, subtree, p, i)
+                return v
+            end
+            prev = next_val
+        elseif prev isa AbstractVector
+            if !(token isa Int) || token <= 0
+                throw(ElementInsertionError(prev, p, i))
+            end
+            if i == n
+                _assign_vector_entry!(prev, token, converted, p, i)
+                return v
+            end
+            if checkbounds(Bool, prev, token) && !ismissing(prev[token])
+                prev = prev[token]
+            else
+                subtree = _build_subtree(p, i + 1, converted)
+                _assign_vector_entry!(prev, token, subtree, p, i; is_intermediate = true)
+                return v
+            end
+        else
+            throw(ElementInsertionError(prev, p, i))
         end
     end
-    key = prev isa AbstractDict ? _pointer_key(prev, p.tokens[end]) : p.tokens[end]
-    prev[key] = _convert_v(v, p)
     return v
 end
 
 # pointer manipulation functions
 function Base.append!(p::Pointer, token::Union{String, Int})
+    if token isa Int && token <= 0
+        throw(ArgumentError("JSON Pointer array indices must be positive integers; got $token"))
+    end
     push!(p.tokens, token)
     return p
 end
@@ -338,50 +504,140 @@ function Base.pop!(p::Pointer)
     return p
 end
 
-# Exception Handling 
+# Exception Handling
 struct ElementRetrievalError <: Exception
     collection
     pointer::Pointer
     token_index
 end
-function Base.showerror(io::IO, err::ElementRetrievalError)   
-    error_msg = string("ElementRetrievalError:\"", mark_error_in_pointer(err.pointer, err.token_index), "\" from: ", err.collection, "\n └")
 
-    width_limit = displaysize()[2] * 3
-    if textwidth(error_msg) >= width_limit
-        print(io, first(error_msg, max(0, width_limit - 6)), "...")
-    else 
-        print(io, error_msg)
-    end
-
-    token = err.pointer.tokens[err.token_index]
-    if isa(err.collection, AbstractDict)
-        showerror(io, KeyError(token))
-    elseif isa(err.collection, AbstractArray)
-        showerror(io, BoundsError(err.collection, token))
-    else 
-        showerror(io, MethodError(_getindex, (err.collection, token)))
-    end
-end
-
-struct ElementInsertionError <: Exception 
+struct ElementInsertionError <: Exception
     collection
     pointer::Pointer
     token_index
+    reason::Union{Nothing, String}
+end
+ElementInsertionError(collection, pointer::Pointer, token_index) =
+    ElementInsertionError(collection, pointer, token_index, nothing)
+
+function _truncate_to_width(s::AbstractString, max_width::Int)
+    if textwidth(s) <= max_width
+        return String(s)
+    end
+    max_width <= 3 && return "." ^ max(0, max_width)
+    buf = IOBuffer()
+    width = 0
+    limit = max_width - 3
+    for c in s
+        cw = textwidth(c)
+        if width + cw > limit
+            break
+        end
+        print(buf, c)
+        width += cw
+    end
+    print(buf, "...")
+    return String(take!(buf))
+end
+
+function _bounded_text(io::IO, s::AbstractString, default_budget::Int)
+    cols = displaysize(io)[2]
+    if get(io, :limit, false)
+        return _truncate_to_width(s, max(12, min(default_budget, cols)))
+    end
+    return _truncate_to_width(s, max(default_budget, cols * 3))
+end
+
+function _print_marked_pointer(io::IO, p::Pointer, token_index::Int)
+    tokens = p.tokens
+    limit = get(io, :limit, false)
+    cols = displaysize(io)[2]
+    seg_budget = limit ? max(10, cols ÷ 2) : max(80, cols * 2)
+    for (i, tok) in enumerate(tokens)
+        print(io, "/")
+        seg = _truncate_to_width(_escape_token(tok), seg_budget)
+        if i == token_index
+            printstyled(io, seg; bold = true, color = :red)
+        else
+            print(io, seg)
+        end
+    end
+end
+
+function mark_error_in_pointer(io::IO, p::Pointer, token_index::Int)
+    _print_marked_pointer(io, p, token_index)
+end
+function mark_error_in_pointer(p::Pointer, token_index::Int)
+    return sprint(_print_marked_pointer, p, token_index)
+end
+
+function _format_token_for_error(io::IO, token)
+    return _bounded_text(io, repr(token), 60)
+end
+
+function Base.showerror(io::IO, err::ElementRetrievalError)
+    token = err.pointer.tokens[err.token_index]
+    print(io, "ElementRetrievalError: failed at token ", err.token_index, " (",
+        _format_token_for_error(io, token), ") in pointer \"")
+    _print_marked_pointer(io, err.pointer, err.token_index)
+    print(io, "\" on ", _bounded_text(io, summary(err.collection), 80), "\n └ ")
+
+    if err.collection isa AbstractDict
+        if token isa String
+            print(io, "KeyError: key ", _format_token_for_error(io, token), " not found")
+        else
+            print(io, "expected a String object key for ", typeof(err.collection),
+                ", got array index ", token)
+        end
+    elseif err.collection isa AbstractArray
+        if token isa Int
+            print(io, "index ", token, " is out of bounds for ", summary(err.collection),
+                " (axes ", axes(err.collection), ")")
+        else
+            print(io, "expected a positive Int array index for ", typeof(err.collection),
+                ", got object key ", _format_token_for_error(io, token))
+        end
+    elseif err.collection isa Tuple
+        if token isa Int
+            print(io, "index ", token, " is out of bounds for ", typeof(err.collection),
+                " of length ", length(err.collection))
+        else
+            print(io, "expected a positive Int index for ", typeof(err.collection),
+                ", got object key ", _format_token_for_error(io, token))
+        end
+    else
+        print(io, "cannot traverse into ", typeof(err.collection),
+            " with token ", _format_token_for_error(io, token),
+            "; expected an AbstractDict, AbstractArray, or Tuple")
+    end
 end
 
 function Base.showerror(io::IO, err::ElementInsertionError)
-    error_msg = string("ElementInsertionError:\"", mark_error_in_pointer(err.pointer, err.token_index), "\" to: ", err.collection, "\n └")
+    token = err.pointer.tokens[err.token_index]
+    print(io, "ElementInsertionError: failed at token ", err.token_index, " (",
+        _format_token_for_error(io, token), ") in pointer \"")
+    _print_marked_pointer(io, err.pointer, err.token_index)
+    print(io, "\" on ", _bounded_text(io, summary(err.collection), 80), "\n └ ")
 
-    print(io, error_msg)
-end
-
-function mark_error_in_pointer(p::Pointer, token_index::Int)
-    tokens = p.tokens
-    error_msg = join(tokens[1:token_index-1], "/")
-    error_msg *= string("/", "\033[1m\033[31m", tokens[token_index], "\033[0m")
-    if token_index < length(tokens)
-        error_msg *= "/" * join(tokens[token_index+1:end], "/")
+    if err.reason !== nothing
+        print(io, err.reason)
+    elseif err.collection isa AbstractDict
+        print(io, "expected a String object key for ", typeof(err.collection),
+            ", got ", typeof(token), " token ", _format_token_for_error(io, token))
+    elseif err.collection isa AbstractVector
+        if token isa Int && token <= 0
+            print(io, "expected a positive Int index for ", typeof(err.collection),
+                ", got ", token)
+        else
+            print(io, "expected a positive Int index for ", typeof(err.collection),
+                ", got ", typeof(token), " token ", _format_token_for_error(io, token))
+        end
+    elseif err.collection isa Tuple
+        print(io, "cannot mutate immutable ", typeof(err.collection),
+            " at token ", _format_token_for_error(io, token))
+    else
+        print(io, "cannot insert into ", typeof(err.collection),
+            " with token ", _format_token_for_error(io, token),
+            "; expected a mutable AbstractDict or AbstractVector")
     end
-    return error_msg
 end
