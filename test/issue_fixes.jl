@@ -301,7 +301,9 @@ end
     catch e
         e
     end
-    narrow = sprint(showerror, err_huge; context = (:color => false, :limit => true, :displaysize => (10, 30)))
+    narrow_buf = IOBuffer()
+    showerror(IOContext(narrow_buf, :color => false, :limit => true, :displaysize => (10, 30)), err_huge)
+    narrow = String(take!(narrow_buf))
     @test !occursin("\033", narrow)
     @test !occursin(huge_key, narrow)
     @test occursin("...", narrow)
