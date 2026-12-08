@@ -1,138 +1,168 @@
 # JSONPointer
+
 ![LICENSE MIT](https://img.shields.io/badge/license-MIT-brightgreen.svg?style=flat-square)
-[![Run CI](https://github.com/YongHee-Kim/JSONPointer.jl/actions/workflows/ci-master.yml/badge.svg)](https://github.com/YongHee-Kim/JSONPointer.jl/actions/workflows/ci-master.yml)
-[![Converage](https://github.com/YongHee-Kim/JSONPointer.jl/blob/gh-pages/docs/coverage/badge_linecoverage.svg)](https://yonghee-kim.github.io/JSONPointer.jl/coverage/index)
+[![Run CI](https://github.com/YongHee-Kim/JSONPointer.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/YongHee-Kim/JSONPointer.jl/actions/workflows/CI.yml)
 
-Implementation of JSON Pointers according to [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901)
+Navigate and update nested dictionaries and arrays using JSON Pointer paths.
+Supports Julia 1.3 and later Julia 1.x releases.
 
-# Overview
-[JSONPointer](https://tools.ietf.org/html/rfc6901/) is a Unicode string containing a sequence of zero or more reference tokens, each prefixed by a '/' (%x2F) character.
+The syntax is based on [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901), with
+Julia-specific extensions: one-based array indices, optional type suffixes,
+and backslash-prefixed numeric object keys.
 
-## Key Features
-- JSONPointer Syntax Support: The package supports the creation and manipulation of JSON Pointers, allowing users to navigate and access elements within JSON data structures.
+## Installation
 
-**Exported Functions and Types:**
-- `@j_str`: allowing string literal `j"/foo"` to construct a JSONPointer 
-- `PointerDict`: A type that extends AbstractDict to support JSON Pointers.
-- `has_pointer`, `get_pointer`, `set_pointer!`: Functions to check if a pointer exists, retrieve a value by pointer, and set a value by pointer, respectively.
-
-# Tutorial 
-
-## Installation  
-JSONPointer is a registered package, you can simply install it by using the Julia package manager in two ways:
-
-with the `Pkg` module
-```julia 
+```julia
 using Pkg
 Pkg.add("JSONPointer")
 ```
-or the package manager REPL, simply press the ']' key.
-```julia
-pkg> add JSONPointer
-```
 
-## Creating JSONPointer 
-To create a JSONPointer, you can use the litteral string `j` or more verbose `JSONPointer.Pointer` type
+## Dictionary indexing
+
+Use `j"..."` to construct a pointer. `Dict` and `OrderedDict` support pointer
+indexing directly when their key type is `AbstractString`, a string subtype,
+or `Symbol`:
 
 ```julia
 using JSONPointer
 
-p1 = j"/foo/bar"
-p2 = j"/bar/1"
-# or 
-p1 = JSONPointer.Pointer("/foo/bar")
-p2 = JSONPointer.Pointer("/bar/1")
+pointer_doc = Dict{String,Any}("foo" => [10, 20])
+pointer_doc[j"/foo/1"] == 10
+pointer_doc[j"/foo/2"] = 30
+
+haskey(pointer_doc, j"/foo/2") == true
+get(pointer_doc, j"/missing", 0) == 0
+get!(pointer_doc, j"/new", 40) == 40
 ```
-In this example, p1 and p2 are JSONPointers that reference paths within a JSON structure.
 
-## Using JSONPointer with `AbstractDict`
-To integrate JSONPointer with AbstractDict types in Julia, you have two effective approaches:
+For ordered storage:
 
-1. Leveraging JSONPointer Functions: Utilize the newly defined functions specifically for JSONPointer, such as `set_pointer!`, `get_pointer`, and `has_pointer`, to interact with your AbstractDict objects.
-
-2. Employing `PointerDict`: Enclose `AbstractDict` instances within PointerDict, which seamlessly integrates with the base interface, enabling operations such as `doc[key]`, `doc[key] = value`, and `haskey(doc, key)`.
-
-### Setting values 
 ```julia
-p1 = j"/foo/bar"
-p2 = j"/bar/1"
+using OrderedCollections
 
-doc = Dict{String, Any}()
-set_pointer!(doc, p1, 1)
-set_pointer!(doc, p2, 2)
-
-# with PointerDict
-pointer_doc = PointerDict(p1 => 1, p2 =>2)
+pointer_doc = OrderedDict{String,Any}("foo" => [10, 20])
+pointer_doc[j"/foo/1"] == 10
 ```
 
-### Getting Values
-Continuing from the previous example 
-```julia 
-pointer_doc[j"/foo"] == get_pointer(doc, j"/foo")
-pointer_doc[j"/bar"][1] == get_pointer(doc, j"/bar/1")
-```
+Use `Any` as the value type when building objects containing different kinds of
+values. Missing intermediate objects and arrays are created during assignment:
 
-### haskey check 
-One other essential features is checking if `key` is valid within `Abstractdict`
-```julia 
-doc = Dict("a" => Dict("b" => Dict("c" => [100, Dict("d" => 200)])))
-has_pointer(doc, j"/a")
-has_pointer(doc, j"/a/b")
-has_pointer(doc, j"/a/b/c/1")
-has_pointer(doc, j"/a/b/c/2")
-has_pointer(doc, j"/a/b/c/2/d")
-
-pointer_doc = PointerDict(doc)
-haskey(pointer_doc, j"/a")
-haskey(pointer_doc, j"/a/b")
-haskey(pointer_doc, j"/a/b/c/1")
-haskey(pointer_doc, j"/a/b/c/2")
-haskey(pointer_doc, j"/a/b/c/2/d")
-```
-
-## Advanced Usage
-
-## Array-index 
-- Note that Julia is using 1-based index, 0-based index can be used if argument `shift_index = true` is given to a `JSONPointer.Pointer` constructer
-``` julia
-julia>JSONPointer.Pointer(j"/foo/0"; shift_index = true)
-```
-
-### Constructing Dictionary With Static type
-
-You can enforce type with `::T` at the end of pointer:
 ```julia
-p1 = j"/a::array"
-p2 = j"/b/2::string"
-data = PointerDict(p1 => [1,2,3], p2 => "Must be a String")
-
-# both of these will throw errors 
-data = PointerDict(p1 => "MethodError", p2 => "Must be a String")
-data = PointerDict(p1 => [1,2,3], p2 => :MethodError)
+doc = Dict{String,Any}()
+doc[j"/foo/bar"] = 1
+doc[j"/items/2"] = "second"
+doc[j"/items/1"] === missing
 ```
 
-The type `T` must be one of the six types supported by JSON:
-  * `::string`
-  * `::number`
-  * `::object`
-  * `::array`
-  * `::boolean`
-  * `::null`
+Constructing `Dict(j"/foo" => 1)` stores a Pointer object as an ordinary key;
+it does not build a nested document. Create a string-keyed dictionary and
+assign through pointers instead.
 
-### append!, deleteat!, pop! with JSONPointer 
-JSONPointer provides basic manipulations after the creation 
+## Converting other dictionary types
+
+Convert other dictionaries to `Dict` or `OrderedDict` for pointer indexing:
+
 ```julia
-p1 = j"/Root/header"
+# existing_dictionary has string keys.
+doc = Dict{String,Any}(existing_dictionary)
+ordered_doc = OrderedDict{String,Any}(existing_dictionary)
 
-append!(p1, "id") == j"/Root/header/id"
-deleteat!(p1, 1) == j"/header/id"
-pop!(p1) == j"/header"
+doc[j"/foo/1"]
+ordered_doc[j"/foo/1"]
 ```
-Note that these mutates the pointer
 
-### String number as a key
-If you need to use a string number as key for dict, put '\' in front of a number
+Conversion creates a new outer dictionary and shares nested mutable values.
+Only the outer dictionary needs conversion for bracket syntax; pointer
+traversal can read nested objects implementing the required `AbstractDict`
+operations. Use `deepcopy` when you need an independent copy of nested values.
+For Symbol-keyed input, use `Dict{Symbol,Any}` or `OrderedDict{Symbol,Any}`.
+
+`PointerDict` has been removed. Replace `PointerDict(existing_dictionary)` with
+an explicit conversion as above. Replace its pair constructor with an empty
+dictionary followed by pointer assignments.
+
+## Object keys and helper functions
+
+Symbol-keyed dictionaries keep their keys:
+
 ```julia
-p1 = j"/\10"
-data = PointerDict(p1 => "this won't be a array")
+doc = Dict{Symbol,Any}(:name => "Julia")
+doc[j"/name"] == "Julia"
+doc[j"/version"] = "1.3"
+doc[:version] == "1.3"
 ```
+
+Direct pointer methods are restricted to string/Symbol key types so dictionaries
+that store Pointer objects as ordinary keys keep their storage behavior.
+For broad key types such as `Dict{Any,Any}`, convert to a dictionary with an
+explicit string key type or use the helper functions:
+
+```julia
+doc = Dict{Any,Any}("foo" => [10, 20])
+get_pointer(doc, j"/foo/1") == 10
+has_pointer(doc, j"/foo/2") == true
+set_pointer!(doc, j"/foo/2", 30)
+get_pointer(doc, j"/missing", 0) == 0
+```
+
+These helpers accept other `AbstractDict` implementations too. Broad-key
+objects must contain only string keys. Unsupported keys, such as integers or
+mixed string/Symbol keys, raise `ArgumentError` during traversal. Normalize
+mixed keys explicitly before using pointers.
+
+An empty pointer (`j""`) retrieves the root object. Assigning through an empty
+pointer raises `ArgumentError`; replace the dictionary variable instead.
+A missing path raises `JSONPointer.ElementRetrievalError` when indexed.
+Pointer-based deletion and `pop!` are not provided.
+
+## Array indices and escaping
+
+Array indices start at one. Translate zero-based indices when constructing a
+pointer programmatically:
+
+```julia
+p = JSONPointer.Pointer("/foo/0"; shift_index = true)
+Dict("foo" => [10, 20])[p] == 10
+```
+
+`shift_index` is not a complete strict RFC mode: numeric tokens are always
+parsed as array indices. To address a numeric object key, prefix the number
+with a backslash:
+
+```julia
+doc = Dict("10" => "ten")
+doc[j"/\10"] == "ten"
+```
+
+Use `~0` for a literal `~` and `~1` for a literal `/` in member names.
+Empty path segments address empty-string member names. URI fragment pointers
+such as `j"#/a%20b"` decode percent escapes, including UTF-8 characters.
+
+## Type suffixes
+
+A suffix on the final token requests conversion during assignment:
+
+```julia
+doc = Dict{String,Any}()
+doc[j"/items::array"] = [1, 2, 3]
+doc[j"/name::string"] = "Julia"
+# doc[j"/name::string"] = 1  # Raises ArgumentError.
+```
+
+Supported suffixes are `::string`, `::number`, `::object`, `::array`,
+`::boolean`, and `::null`. The null extension uses Julia's `missing` value.
+Suffixes apply to writes, not read-time type checks.
+
+## Modifying pointers
+
+```julia
+p = JSONPointer.Pointer("/Root/header")
+append!(p, "id") == j"/Root/header/id"
+deleteat!(p, 1) == j"/header/id"
+pop!(p) == j"/header"
+```
+
+These operations mutate the pointer. Pointers compare by their tokens and type
+suffix. Do not mutate a pointer while it is stored in a `Set` or used as a
+dictionary key. `unique` keeps the first occurrence and shares the original
+pointer objects.
